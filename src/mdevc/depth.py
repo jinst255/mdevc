@@ -35,11 +35,29 @@ class DepthEstimator:
         self.device = device or select_device()
         self.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
 
+        if self.device.type == "cuda":
+            # DepthPro always resizes each frame to a fixed 1536x1536 internally, so every
+            # inference call has identical tensor shapes — the exact case cuDNN's autotuner
+            # is built for. It benchmarks conv algorithms once on the first frame and reuses
+            # the fastest one afterward, which matters most for video (many same-shape calls).
+            torch.backends.cudnn.benchmark = True
+
         self.processor = DepthProImageProcessor.from_pretrained(CHECKPOINT)
         self.model = DepthProForDepthEstimation.from_pretrained(
             CHECKPOINT, torch_dtype=self.dtype
         ).to(self.device)
         self.model.eval()
+
+        if self.device.type == "cuda":
+            # cuDNN 9's backend plugin libraries (libcudnn_cnn.so.9 etc.) are lazily
+            # dlopen'd on the first conv call. Force that one-time load to happen here,
+            # synchronously on the main thread right after the model is built, rather
+            # than letting it happen implicitly on whichever thread handles the first
+            # real request — Gradio's queue workers, CUDA event-handler threads, and
+            # BLAS thread pools are all active by that point, and racing cuDNN's lazy
+            # plugin load against them is what caused intermittent
+            # "Invalid handle. Cannot load symbol cudnnGetVersion" aborts.
+            self.estimate(Image.new("RGB", (64, 64)))
 
     @torch.inference_mode()
     def estimate(self, image: Image.Image) -> tuple[np.ndarray, float | None]:

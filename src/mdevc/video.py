@@ -8,12 +8,17 @@ video).
 from __future__ import annotations
 
 import json
+import queue
 import subprocess
-from collections.abc import Iterator
+import threading
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
+
+T = TypeVar("T")
 
 
 @dataclass
@@ -90,16 +95,54 @@ def scaled_size(width: int, height: int, scale: float) -> tuple[int, int]:
     return out_w, out_h
 
 
+_SENTINEL = object()
+
+
+def prefetch(iterable: Iterable[T], buffer_size: int = 2) -> Iterator[T]:
+    """Run `iterable` (e.g. ffmpeg frame decode) on a background thread.
+
+    Lets decode of the next item overlap with whatever the consumer is doing
+    with the current one (typically GPU inference), instead of the two
+    running strictly back-to-back. `buffer_size` bounds how many decoded
+    frames can queue up ahead of the consumer, keeping the extra RAM use
+    fixed regardless of video length.
+    """
+    q: queue.Queue = queue.Queue(maxsize=buffer_size)
+
+    def _produce() -> None:
+        try:
+            for item in iterable:
+                q.put(item)
+        except Exception as exc:  # noqa: BLE001 - propagated to the consumer below
+            q.put(exc)
+            return
+        q.put(_SENTINEL)
+
+    thread = threading.Thread(target=_produce, daemon=True)
+    thread.start()
+    try:
+        while True:
+            item = q.get()
+            if item is _SENTINEL:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        thread.join(timeout=1)
+
+
 class VideoWriter:
     """Encodes rawvideo RGB24 frames with ffmpeg, then muxes back the source audio."""
 
     def __init__(self, output_path: str | Path, width: int, height: int, fps: float,
-                 source_for_audio: str | Path | None = None) -> None:
+                 source_for_audio: str | Path | None = None, include_audio: bool = True) -> None:
         self.output_path = Path(output_path)
         self.width = width
         self.height = height
         self.fps = fps or 25.0
         self.source_for_audio = source_for_audio
+        self.include_audio = include_audio
         self._silent_path = self.output_path.with_name(f".{self.output_path.stem}_silent.mp4")
 
         cmd = [
@@ -124,7 +167,7 @@ class VideoWriter:
         self._proc.wait()
 
         has_audio = False
-        if self.source_for_audio is not None:
+        if self.include_audio and self.source_for_audio is not None:
             try:
                 has_audio = probe(self.source_for_audio).has_audio
             except (subprocess.CalledProcessError, StopIteration):

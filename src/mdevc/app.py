@@ -59,6 +59,7 @@ def process_video(
     layout: str,
     scale: float,
     frame_stride: int,
+    include_audio: bool = True,
     progress: gr.Progress = gr.Progress(),
 ):
     if video_path is None:
@@ -77,8 +78,12 @@ def process_video(
     compute_count = 0
     last_depth_rgb: np.ndarray | None = None
 
-    with video_io.VideoWriter(output_path, write_w, out_h, info.fps, source_for_audio=video_path) as writer:
-        for i, frame in enumerate(video_io.iter_frames(video_path, scale=scale)):
+    with video_io.VideoWriter(
+        output_path, write_w, out_h, info.fps,
+        source_for_audio=video_path, include_audio=include_audio,
+    ) as writer:
+        frames = video_io.prefetch(video_io.iter_frames(video_path, scale=scale))
+        for i, frame in enumerate(frames):
             if last_depth_rgb is None or i % frame_stride == 0:
                 depth_m, _ = estimator.estimate(Image.fromarray(frame))
                 last_depth_rgb = colorize_depth(depth_m, colormap)
@@ -139,13 +144,17 @@ def build_interface() -> gr.Blocks:
                             label="Process every Nth frame (the real speed lever on CPU — "
                                   "skipped frames reuse the last computed depth map)",
                         )
+                        video_audio = gr.Checkbox(value=True, label="Include original audio")
                         video_button = gr.Button("Estimate depth", variant="primary")
                     with gr.Column():
                         video_output = gr.Video(label="Depth video")
 
                 video_button.click(
                     process_video,
-                    inputs=[video_input, video_colormap, video_layout, video_scale, video_stride],
+                    inputs=[
+                        video_input, video_colormap, video_layout, video_scale,
+                        video_stride, video_audio,
+                    ],
                     outputs=[video_output],
                 )
 
